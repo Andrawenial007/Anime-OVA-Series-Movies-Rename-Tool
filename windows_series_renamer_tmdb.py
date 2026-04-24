@@ -1,0 +1,478 @@
+import os
+import re
+import csv
+import json
+import time
+import shutil
+import threading
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Dict, List, Tuple
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+APP_TITLE = "Series Episode Renamer – TMDb"
+CONFIG_FILE = Path.home() / ".series_episode_renamer_tmdb.json"
+VIDEO_EXTENSIONS = {
+    ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".flv", ".webm"
+}
+
+
+@dataclass
+class MediaFile:
+    path: Path
+    season: Optional[int]
+    episode: Optional[int]
+    current_name: str
+    proposed_name: str = ""
+    episode_title: str = ""
+    status: str = ""
+
+
+@dataclass
+class TmdbShow:
+    id: int
+    name: str
+    original_name: str
+    first_air_date: str
+    overview: str
+
+
+class TmdbClient:
+    BASE_URL = "https://api.themoviedb.org/3"
+
+    def __init__(self, token_or_key: str, language: str = "de-DE"):
+        self.token_or_key = token_or_key.strip()
+        self.language = language.strip() or "de-DE"
+
+    def _headers(self) -> Dict[str, str]:
+        # TMDb supports Bearer tokens. API-key mode is handled via query params below.
+        if self.token_or_key.startswith("ey") or len(self.token_or_key) > 60:
+            return {"Authorization": f"Bearer {self.token_or_key}", "Accept": "application/json"}
+        return {"Accept": "application/json"}
+
+    def _params(self, extra: Optional[dict] = None) -> dict:
+        params = {"language": self.language}
+        if not (self.token_or_key.startswith("ey") or len(self.token_or_key) > 60):
+            params["api_key"] = self.token_or_key
+        if extra:
+            params.update(extra)
+        return params
+
+    def get(self, endpoint: str, params: Optional[dict] = None) -> dict:
+        if requests is None:
+            raise RuntimeError("Das Python-Paket 'requests' ist nicht installiert. Bitte ausführen: pip install requests")
+        url = self.BASE_URL + endpoint
+        r = requests.get(url, headers=self._headers(), params=self._params(params), timeout=20)
+        if r.status_code == 401:
+            raise RuntimeError("TMDb API-Key/Token ist ungültig oder fehlt.")
+        if r.status_code == 404:
+            raise RuntimeError("TMDb-Datensatz nicht gefunden.")
+        if not r.ok:
+            raise RuntimeError(f"TMDb Fehler {r.status_code}: {r.text[:300]}")
+        return r.json()
+
+    def search_tv(self, query: str, year: str = "") -> List[TmdbShow]:
+        params = {"query": query, "include_adult": "false"}
+        if year.strip().isdigit():
+            params["first_air_date_year"] = year.strip()
+        data = self.get("/search/tv", params)
+        results = []
+        for item in data.get("results", [])[:20]:
+            results.append(TmdbShow(
+                id=int(item.get("id")),
+                name=item.get("name") or "",
+                original_name=item.get("original_name") or "",
+                first_air_date=item.get("first_air_date") or "",
+                overview=item.get("overview") or ""
+            ))
+        return results
+
+    def get_season_episodes(self, show_id: int, season_number: int) -> Dict[int, str]:
+        data = self.get(f"/tv/{show_id}/season/{season_number}")
+        episodes = {}
+        for ep in data.get("episodes", []):
+            number = ep.get("episode_number")
+            name = ep.get("name") or ""
+            if number is not None:
+                episodes[int(number)] = name.strip()
+        return episodes
+
+
+class SeriesRenamerApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_TITLE)
+        self.geometry("1220x760")
+        self.minsize(1050, 650)
+
+        self.folder_var = tk.StringVar()
+        self.series_var = tk.StringVar()
+        self.year_var = tk.StringVar()
+        self.language_var = tk.StringVar(value="de-DE")
+        self.season_override_var = tk.StringVar()
+        self.api_var = tk.StringVar()
+        self.format_var = tk.StringVar(value="{series} - S{season:02d}E{episode:02d} - {title}{ext}")
+        self.recursive_var = tk.BooleanVar(value=False)
+        self.use_folder_as_title_var = tk.BooleanVar(value=True)
+        self.selected_show: Optional[TmdbShow] = None
+        self.media_files: List[MediaFile] = []
+        self.episode_titles: Dict[int, str] = {}
+
+        self.load_config()
+        self.build_ui()
+
+    def load_config(self):
+        if CONFIG_FILE.exists():
+            try:
+                data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+                self.api_var.set(data.get("api", ""))
+                self.language_var.set(data.get("language", "de-DE"))
+                self.format_var.set(data.get("format", "{series} - S{season:02d}E{episode:02d} - {title}{ext}"))
+            except Exception:
+                pass
+
+    def save_config(self):
+        data = {
+            "api": self.api_var.get().strip(),
+            "language": self.language_var.get().strip(),
+            "format": self.format_var.get().strip(),
+        }
+        try:
+            CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def build_ui(self):
+        root = ttk.Frame(self, padding=10)
+        root.pack(fill="both", expand=True)
+
+        top = ttk.LabelFrame(root, text="1. Ordner und Serie", padding=10)
+        top.pack(fill="x")
+
+        ttk.Label(top, text="Ordner:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.folder_var).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(top, text="Auswählen", command=self.choose_folder).grid(row=0, column=2)
+        ttk.Checkbutton(top, text="Unterordner scannen", variable=self.recursive_var).grid(row=0, column=3, padx=8)
+
+        ttk.Label(top, text="Serientitel:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(top, textvariable=self.series_var).grid(row=1, column=1, sticky="ew", padx=6, pady=(8, 0))
+        ttk.Button(top, text="TMDb suchen", command=self.search_tmdb_threaded).grid(row=1, column=2, pady=(8, 0))
+        ttk.Checkbutton(top, text="Titel aus Ordner übernehmen", variable=self.use_folder_as_title_var).grid(row=1, column=3, padx=8, pady=(8, 0))
+
+        ttk.Label(top, text="Jahr optional:").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(top, textvariable=self.year_var, width=10).grid(row=2, column=1, sticky="w", padx=6, pady=(8, 0))
+        ttk.Label(top, text="Sprache:").grid(row=2, column=1, sticky="w", padx=(100, 0), pady=(8, 0))
+        ttk.Entry(top, textvariable=self.language_var, width=8).grid(row=2, column=1, sticky="w", padx=(155, 0), pady=(8, 0))
+        ttk.Label(top, text="Season erzwingen optional:").grid(row=2, column=2, sticky="e", pady=(8, 0))
+        ttk.Entry(top, textvariable=self.season_override_var, width=8).grid(row=2, column=3, sticky="w", padx=8, pady=(8, 0))
+
+        ttk.Label(top, text="TMDb API Key oder Read Access Token:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(top, textvariable=self.api_var, show="*").grid(row=3, column=1, sticky="ew", padx=6, pady=(8, 0))
+        ttk.Button(top, text="Dateien scannen", command=self.scan_folder).grid(row=3, column=2, pady=(8, 0))
+        ttk.Button(top, text="Config speichern", command=self.save_config).grid(row=3, column=3, sticky="w", pady=(8, 0))
+
+        ttk.Label(top, text="Rename-Format:").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(top, textvariable=self.format_var).grid(row=4, column=1, columnspan=3, sticky="ew", padx=6, pady=(8, 0))
+        top.columnconfigure(1, weight=1)
+
+        middle = ttk.PanedWindow(root, orient="horizontal")
+        middle.pack(fill="both", expand=True, pady=10)
+
+        shows_frame = ttk.LabelFrame(middle, text="2. Suchresultate", padding=8)
+        middle.add(shows_frame, weight=1)
+        self.shows_tree = ttk.Treeview(shows_frame, columns=("id", "name", "year", "original"), show="headings", height=10)
+        self.shows_tree.heading("id", text="TMDb ID")
+        self.shows_tree.heading("name", text="Name")
+        self.shows_tree.heading("year", text="Jahr")
+        self.shows_tree.heading("original", text="Original")
+        self.shows_tree.column("id", width=80, anchor="center")
+        self.shows_tree.column("name", width=220)
+        self.shows_tree.column("year", width=70, anchor="center")
+        self.shows_tree.column("original", width=220)
+        self.shows_tree.pack(fill="both", expand=True)
+        self.shows_tree.bind("<<TreeviewSelect>>", self.on_show_select)
+
+        files_frame = ttk.LabelFrame(middle, text="3. Vorschau vor dem Umbenennen", padding=8)
+        middle.add(files_frame, weight=3)
+        columns = ("old", "season", "episode", "title", "new", "status")
+        self.files_tree = ttk.Treeview(files_frame, columns=columns, show="headings", selectmode="extended")
+        for col, text, width in [
+            ("old", "Aktueller Dateiname", 260),
+            ("season", "S", 45),
+            ("episode", "E", 45),
+            ("title", "Folgentitel", 210),
+            ("new", "Neuer Dateiname", 360),
+            ("status", "Status", 150),
+        ]:
+            self.files_tree.heading(col, text=text)
+            self.files_tree.column(col, width=width, anchor="w")
+        self.files_tree.pack(fill="both", expand=True)
+
+        bottom = ttk.Frame(root)
+        bottom.pack(fill="x")
+        ttk.Button(bottom, text="Folgentitel laden + Vorschau erstellen", command=self.build_preview_threaded).pack(side="left")
+        ttk.Button(bottom, text="Ausgewählte umbenennen", command=lambda: self.rename_files(selected_only=True)).pack(side="left", padx=8)
+        ttk.Button(bottom, text="Alle gültigen umbenennen", command=lambda: self.rename_files(selected_only=False)).pack(side="left")
+        ttk.Button(bottom, text="Backup-CSV öffnen", command=self.open_backup_folder).pack(side="left", padx=8)
+        self.status_var = tk.StringVar(value="Bereit.")
+        ttk.Label(bottom, textvariable=self.status_var).pack(side="right")
+
+    def choose_folder(self):
+        folder = filedialog.askdirectory(title="Ordner mit Serienfolgen auswählen")
+        if not folder:
+            return
+        self.folder_var.set(folder)
+        if self.use_folder_as_title_var.get():
+            self.series_var.set(Path(folder).name.replace(".", " ").replace("_", " ").strip())
+
+    def scan_folder(self):
+        folder = Path(self.folder_var.get().strip())
+        if not folder.exists() or not folder.is_dir():
+            messagebox.showerror("Fehler", "Bitte einen gültigen Ordner auswählen.")
+            return
+        self.media_files.clear()
+        pattern_files = folder.rglob("*") if self.recursive_var.get() else folder.iterdir()
+        for p in pattern_files:
+            if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS:
+                s, e = parse_season_episode(p.name)
+                if self.season_override_var.get().strip().isdigit():
+                    s = int(self.season_override_var.get().strip())
+                self.media_files.append(MediaFile(path=p, season=s, episode=e, current_name=p.name))
+        self.media_files.sort(key=lambda m: (m.season or 9999, m.episode or 9999, natural_key(m.current_name)))
+        self.refresh_files_tree()
+        self.status_var.set(f"{len(self.media_files)} Videodateien gefunden.")
+
+    def search_tmdb_threaded(self):
+        threading.Thread(target=self.search_tmdb, daemon=True).start()
+
+    def search_tmdb(self):
+        try:
+            query = self.series_var.get().strip()
+            if not query:
+                raise RuntimeError("Bitte Serientitel eingeben.")
+            self.set_status("Suche bei TMDb...")
+            client = TmdbClient(self.api_var.get(), self.language_var.get())
+            shows = client.search_tv(query, self.year_var.get())
+            self.after(0, lambda: self.fill_shows(shows))
+            self.set_status(f"{len(shows)} TMDb-Resultate gefunden.")
+        except Exception as exc:
+            self.show_error(str(exc))
+
+    def fill_shows(self, shows: List[TmdbShow]):
+        for row in self.shows_tree.get_children():
+            self.shows_tree.delete(row)
+        self.show_map: Dict[str, TmdbShow] = {}
+        for show in shows:
+            year = show.first_air_date[:4] if show.first_air_date else ""
+            iid = str(show.id)
+            self.show_map[iid] = show
+            self.shows_tree.insert("", "end", iid=iid, values=(show.id, show.name, year, show.original_name))
+        if shows:
+            first = str(shows[0].id)
+            self.shows_tree.selection_set(first)
+            self.shows_tree.focus(first)
+            self.selected_show = shows[0]
+
+    def on_show_select(self, _event=None):
+        selected = self.shows_tree.selection()
+        if selected:
+            self.selected_show = self.show_map.get(selected[0])
+            if self.selected_show:
+                self.series_var.set(self.selected_show.name)
+
+    def build_preview_threaded(self):
+        threading.Thread(target=self.build_preview, daemon=True).start()
+
+    def build_preview(self):
+        try:
+            if not self.selected_show:
+                raise RuntimeError("Bitte zuerst eine TMDb-Serie aus den Suchresultaten auswählen.")
+            if not self.media_files:
+                self.scan_folder()
+                if not self.media_files:
+                    raise RuntimeError("Keine Videodateien gefunden.")
+
+            self.set_status("Lade Folgentitel von TMDb...")
+            client = TmdbClient(self.api_var.get(), self.language_var.get())
+            seasons = sorted({m.season for m in self.media_files if m.season is not None})
+            title_cache: Dict[Tuple[int, int], str] = {}
+
+            for season in seasons:
+                episodes = client.get_season_episodes(self.selected_show.id, season)
+                for ep_num, title in episodes.items():
+                    title_cache[(season, ep_num)] = title
+                time.sleep(0.15)  # sanfter gegenüber API
+
+            existing_new_names = set()
+            for m in self.media_files:
+                if m.season is None or m.episode is None:
+                    m.status = "S/E nicht erkannt"
+                    m.proposed_name = ""
+                    m.episode_title = ""
+                    continue
+                title = title_cache.get((m.season, m.episode), "")
+                if not title:
+                    m.status = "Folgentitel nicht gefunden"
+                    m.proposed_name = ""
+                    m.episode_title = ""
+                    continue
+                m.episode_title = title
+                safe_title = sanitize_filename(title)
+                safe_series = sanitize_filename(self.series_var.get().strip() or self.selected_show.name)
+                new_name = self.format_var.get().format(
+                    series=safe_series,
+                    season=m.season,
+                    episode=m.episode,
+                    title=safe_title,
+                    ext=m.path.suffix
+                )
+                new_name = sanitize_filename_keep_extension(new_name, m.path.suffix)
+                if new_name in existing_new_names:
+                    m.status = "Doppelter Zielname"
+                elif (m.path.parent / new_name).exists() and new_name != m.current_name:
+                    m.status = "Zieldatei existiert bereits"
+                else:
+                    m.status = "OK"
+                existing_new_names.add(new_name)
+                m.proposed_name = new_name
+
+            self.after(0, self.refresh_files_tree)
+            self.set_status("Vorschau erstellt. Bitte prüfen, dann Rename bestätigen.")
+        except Exception as exc:
+            self.show_error(str(exc))
+
+    def refresh_files_tree(self):
+        for row in self.files_tree.get_children():
+            self.files_tree.delete(row)
+        for idx, m in enumerate(self.media_files):
+            self.files_tree.insert("", "end", iid=str(idx), values=(
+                m.current_name,
+                "" if m.season is None else f"{m.season:02d}",
+                "" if m.episode is None else f"{m.episode:02d}",
+                m.episode_title,
+                m.proposed_name,
+                m.status,
+            ))
+
+    def rename_files(self, selected_only: bool):
+        if selected_only:
+            selected = [int(i) for i in self.files_tree.selection()]
+        else:
+            selected = list(range(len(self.media_files)))
+        targets = [self.media_files[i] for i in selected if self.media_files[i].status == "OK" and self.media_files[i].proposed_name]
+        if not targets:
+            messagebox.showinfo("Keine gültigen Dateien", "Es gibt keine ausgewählten/gültigen Dateien mit Status OK.")
+            return
+
+        msg = f"{len(targets)} Datei(en) wirklich umbenennen?\n\nVorher bitte die Vorschau prüfen."
+        if not messagebox.askyesno("Rename bestätigen", msg):
+            return
+
+        backup_path = self.write_backup_csv(targets)
+        renamed = 0
+        errors = []
+        for m in targets:
+            src = m.path
+            dst = m.path.parent / m.proposed_name
+            try:
+                if src == dst:
+                    continue
+                os.rename(src, dst)
+                m.path = dst
+                m.current_name = dst.name
+                m.status = "Umbenannt"
+                renamed += 1
+            except Exception as exc:
+                m.status = f"Fehler: {exc}"
+                errors.append(f"{src.name}: {exc}")
+        self.refresh_files_tree()
+        self.status_var.set(f"{renamed} Dateien umbenannt. Backup: {backup_path.name}")
+        if errors:
+            messagebox.showwarning("Teilweise Fehler", "\n".join(errors[:10]))
+        else:
+            messagebox.showinfo("Fertig", f"{renamed} Dateien wurden umbenannt.\nBackup-CSV:\n{backup_path}")
+
+    def write_backup_csv(self, files: List[MediaFile]) -> Path:
+        folder = Path(self.folder_var.get().strip())
+        backup_dir = folder / "_rename_backups"
+        backup_dir.mkdir(exist_ok=True)
+        backup_path = backup_dir / f"rename_backup_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        with backup_path.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f, delimiter=";")
+            writer.writerow(["old_full_path", "new_full_path", "old_name", "new_name", "season", "episode", "episode_title"])
+            for m in files:
+                writer.writerow([
+                    str(m.path),
+                    str(m.path.parent / m.proposed_name),
+                    m.current_name,
+                    m.proposed_name,
+                    m.season,
+                    m.episode,
+                    m.episode_title,
+                ])
+        return backup_path
+
+    def open_backup_folder(self):
+        folder = Path(self.folder_var.get().strip()) / "_rename_backups"
+        folder.mkdir(exist_ok=True)
+        os.startfile(folder)
+
+    def set_status(self, msg: str):
+        self.after(0, lambda: self.status_var.set(msg))
+
+    def show_error(self, msg: str):
+        self.after(0, lambda: messagebox.showerror("Fehler", msg))
+        self.set_status("Fehler.")
+
+
+def parse_season_episode(filename: str) -> Tuple[Optional[int], Optional[int]]:
+    name = Path(filename).stem
+
+    patterns = [
+        r"(?i)S(?P<s>\d{1,2})[ ._\-]*E(?P<e>\d{1,3})",       # S01E02
+        r"(?i)(?P<s>\d{1,2})x(?P<e>\d{1,3})",                 # 1x02
+        r"(?i)Season[ ._\-]*(?P<s>\d{1,2}).*Episode[ ._\-]*(?P<e>\d{1,3})",
+        r"(?i)Staffel[ ._\-]*(?P<s>\d{1,2}).*Folge[ ._\-]*(?P<e>\d{1,3})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, name)
+        if m:
+            return int(m.group("s")), int(m.group("e"))
+
+    # Anime/absolute numbering fallback: "Show - 001" => Season unknown, Episode 1
+    m = re.search(r"(?:^|[ ._\-])(?P<e>\d{1,3})(?:[ ._\-]|$)", name)
+    if m:
+        return None, int(m.group("e"))
+    return None, None
+
+
+def sanitize_filename(value: str) -> str:
+    value = value.strip()
+    value = re.sub(r"[\\/:*?\"<>|]", " - ", value)
+    value = re.sub(r"\s+", " ", value)
+    value = re.sub(r"\s+-\s+(?:-\s+)+", " - ", value)
+    return value.strip(" .-") or "Untitled"
+
+
+def sanitize_filename_keep_extension(filename: str, ext: str) -> str:
+    ext = ext if ext.startswith(".") else f".{ext}"
+    if filename.lower().endswith(ext.lower()):
+        base = filename[:-len(ext)]
+    else:
+        base = filename
+    return sanitize_filename(base) + ext
+
+
+def natural_key(text: str):
+    return [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", text)]
+
+
+if __name__ == "__main__":
+    app = SeriesRenamerApp()
+    app.mainloop()
